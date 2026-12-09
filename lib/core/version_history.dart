@@ -36,6 +36,15 @@ class VersionHistoryConfig {
 
   static const List<VersionRelease> releases = [
       VersionRelease(
+      version: '0.12.1',
+      releaseDate: '2026-12-9',
+      changeLogs: [
+        '新增：统计界面对连续的统计',
+        '优化：电脑端的排序ui',
+        '优化：跳过的日期不影响连续性',
+      ],
+    ),
+    VersionRelease(
       version: '0.12.0',
       releaseDate: '2026-11-26',
       changeLogs: [
