@@ -602,6 +602,7 @@ class RsipEngine extends ChangeNotifier {
     }
   }
 
+  /// 计算指定历史记录子集与参考日期下的习惯连续性得分（跳过日不影响连续性）
   NodeScoreResult computeNodeScoreFromRecords({
     required String nodeId,
     required DateTime createdAt,
@@ -641,6 +642,7 @@ class RsipEngine extends ChangeNotifier {
 
     double energy = 0.0;
     int streak = 0;
+    int maxStreak = 0;
     int lastBrokenStreak = 0;
     bool justBroke = false;
     final List<int> windowEvents = [];
@@ -660,6 +662,7 @@ class RsipEngine extends ChangeNotifier {
         final net = dailyNetDelta[d]!;
         if (net > 0) {
           streak += 1;
+          if (streak > maxStreak) maxStreak = streak;
           energy += 1.0;
           justBroke = false;
           windowEvents.add(1);
@@ -675,6 +678,7 @@ class RsipEngine extends ChangeNotifier {
           windowEvents.add(0);
         }
       } else if (hasSkipOnDay) {
+        // 跳过日：保持当前 streak 与 energy 不变，既不断签也不虚增天数
         continue;
       } else {
         lastBrokenStreak = streak;
@@ -690,7 +694,7 @@ class RsipEngine extends ChangeNotifier {
     }
 
     if (windowEvents.isEmpty) {
-      return const NodeScoreResult();
+      return NodeScoreResult(streak: streak, maxStreak: maxStreak);
     }
 
     final int wLimit = _scoreConfig.windowSize.clamp(1, 1000);
@@ -731,6 +735,7 @@ class RsipEngine extends ChangeNotifier {
       score: totalScore,
       energy: energy,
       streak: streak,
+      maxStreak: maxStreak,
       lastBrokenStreak: lastBrokenStreak,
       rValue: rVal,
       hValue: hVal,
@@ -1249,6 +1254,97 @@ class RsipEngine extends ChangeNotifier {
       }
     }
     return consecutive;
+  }
+
+  /// 计算单个节点历史最长连续正向打钩次数（跳过记录不影响连续性）
+  int getNodeMaxConsecutiveCount(String nodeId) {
+    final nodeRecords = <MapEntry<int, ProgressRecord>>[];
+    for (int i = 0; i < _history.length; i++) {
+      final r = _history[i];
+      if (!r.isEdit && !r.isSkip && r.nodeId == nodeId && r.delta != 0) {
+        nodeRecords.add(MapEntry(i, r));
+      }
+    }
+    if (nodeRecords.isEmpty) return 0;
+
+    nodeRecords.sort((a, b) {
+      final cmp = a.value.time.compareTo(b.value.time);
+      return cmp != 0 ? cmp : a.key.compareTo(b.key);
+    });
+
+    int maxRun = 0;
+    int currentRun = 0;
+    for (final entry in nodeRecords) {
+      if (entry.value.delta > 0) {
+        currentRun++;
+        if (currentRun > maxRun) maxRun = currentRun;
+      } else {
+        currentRun = 0;
+      }
+    }
+    return maxRun;
+  }
+
+  /// 全局连续天数统计（当日有正向打卡则 +1；仅包含跳过记录的日期透传冻结，不影响连续性）
+  ({int currentStreak, int maxStreak}) getGlobalStreakStats() {
+    final actionRecords = _history
+        .where((r) => !r.isEdit && (r.delta != 0 || r.isSkip))
+        .toList();
+    if (actionRecords.isEmpty) {
+      return (currentStreak: 0, maxStreak: 0);
+    }
+
+    final Set<DateTime> positiveDays = {};
+    final Set<DateTime> negativeDays = {};
+    final Set<DateTime> skipDays = {};
+    DateTime? earliestDate;
+
+    for (final r in actionRecords) {
+      final d = getEffectiveDate(r.time);
+      if (earliestDate == null || d.isBefore(earliestDate)) {
+        earliestDate = d;
+      }
+      if (r.isSkip) {
+        skipDays.add(d);
+      } else if (r.delta > 0) {
+        positiveDays.add(d);
+      } else if (r.delta < 0) {
+        negativeDays.add(d);
+      }
+    }
+
+    if (earliestDate == null || positiveDays.isEmpty) {
+      return (currentStreak: 0, maxStreak: 0);
+    }
+
+    final today = getEffectiveDate(DateTime.now());
+    int currentStreak = 0;
+    int maxStreak = 0;
+
+    for (DateTime d = earliestDate;
+        !d.isAfter(today);
+        d = DateTime(d.year, d.month, d.day + 1)) {
+      final hasPos = positiveDays.contains(d);
+      final hasNeg = negativeDays.contains(d);
+      final hasSkip = skipDays.contains(d);
+      final isToday = _isSameDay(d, today);
+
+      if (isToday && !hasPos && !hasNeg && !hasSkip) {
+        break;
+      }
+
+      if (hasPos) {
+        currentStreak++;
+        if (currentStreak > maxStreak) maxStreak = currentStreak;
+      } else if (hasSkip && !hasNeg) {
+        // 仅跳过日：不中断也不额外增加连续天数
+        continue;
+      } else {
+        currentStreak = 0;
+      }
+    }
+
+    return (currentStreak: currentStreak, maxStreak: maxStreak);
   }
 
   // ==========================================

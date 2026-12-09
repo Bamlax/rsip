@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../core/app_theme.dart';
 import '../../core/progress_color_helper.dart';
 import '../../engine/rsip_engine.dart';
+import '../../models/focus_node_model.dart';
 
 class StatisticsView extends StatefulWidget {
   final RsipEngine engine;
@@ -12,9 +13,29 @@ class StatisticsView extends StatefulWidget {
   State<StatisticsView> createState() => _StatisticsViewState();
 }
 
+class _NodeStreakOverview {
+  final FocusNodeModel node;
+  final int currentConsecutive;
+  final int maxConsecutive;
+  final int currentDays;
+  final int maxDays;
+  final int skipCount;
+
+  const _NodeStreakOverview({
+    required this.node,
+    required this.currentConsecutive,
+    required this.maxConsecutive,
+    required this.currentDays,
+    required this.maxDays,
+    required this.skipCount,
+  });
+}
+
 class _StatisticsViewState extends State<StatisticsView> {
   DateTime? _selectedHeatmapDate;
-  int _selectedHeatmapCount = 0;
+  int _selectedHeatmapPos = 0;
+  int _selectedHeatmapNeg = 0;
+  int _selectedHeatmapSkip = 0;
 
   bool _isSameDay(DateTime a, DateTime b) {
     return a.year == b.year && a.month == b.month && a.day == b.day;
@@ -33,14 +54,13 @@ class _StatisticsViewState extends State<StatisticsView> {
             .where((n) => !n.isPrompt && !n.isArchived)
             .toList();
 
-        // 包含正向、负向与跳过的所有有效行为记录
         final allActionRecords = widget.engine.history
             .where((r) => !r.isEdit && (r.delta != 0 || r.isSkip))
             .toList();
 
         final today = widget.engine.getEffectiveDate(DateTime.now());
 
-        // 1. 统计正负次数、跳过次数与胜率（胜率自动排除跳过记录）
+        // 1. 统计正负次数、跳过次数与胜率（胜率排除跳过）
         final totalCount = allActionRecords.length;
         final posCount =
             allActionRecords.where((r) => !r.isSkip && r.delta > 0).length;
@@ -53,36 +73,93 @@ class _StatisticsViewState extends State<StatisticsView> {
             ? (posCount / validDecisionCount * 100.0)
             : 0.0;
 
-        // 2. 活跃天数与连续打卡（含跳过日，保持热力图与活跃节奏连续）
+        // 2. 全局连续天数（跳过日透传冻结，不影响连续性）
+        final globalStreakStats = widget.engine.getGlobalStreakStats();
+
+        // 按天汇总用于热力图与活跃天数
         final Set<DateTime> activeDays = {};
-        final Map<DateTime, int> dailyRecordCount = {};
+        final Map<DateTime, ({int pos, int neg, int skip})> dailyBreakdown = {};
         for (final r in allActionRecords) {
           final d = widget.engine.getEffectiveDate(r.time);
-          activeDays.add(d);
-          dailyRecordCount[d] = (dailyRecordCount[d] ?? 0) + 1;
+          if (!r.isSkip) {
+            activeDays.add(d);
+          }
+          final prev = dailyBreakdown[d] ?? (pos: 0, neg: 0, skip: 0);
+          if (r.isSkip) {
+            dailyBreakdown[d] =
+                (pos: prev.pos, neg: prev.neg, skip: prev.skip + 1);
+          } else if (r.delta > 0) {
+            dailyBreakdown[d] =
+                (pos: prev.pos + 1, neg: prev.neg, skip: prev.skip);
+          } else {
+            dailyBreakdown[d] =
+                (pos: prev.pos, neg: prev.neg + 1, skip: prev.skip);
+          }
         }
 
-        int currentStreak = 0;
-        DateTime checkDay = today;
-        if (!dailyRecordCount.containsKey(checkDay)) {
-          checkDay = checkDay.subtract(const Duration(days: 1));
-        }
-        while (dailyRecordCount.containsKey(checkDay)) {
-          currentStreak++;
-          checkDay = checkDay.subtract(const Duration(days: 1));
-        }
-
-        // 3. 全局平均健康得分
+        // 3. 全局平均健康得分 & 连续性专项统计
         double avgScore = 0.0;
-        if (normalNodes.isNotEmpty) {
-          final totalScore = normalNodes.fold<double>(
-            0.0,
-            (sum, n) => sum + widget.engine.getNodeScore(n.id).score,
+        final List<MapEntry<FocusNodeModel, NodeScoreResult>> scoredNodes = [];
+        final List<_NodeStreakOverview> streakList = [];
+
+        for (final n in normalNodes) {
+          final scoreRes = widget.engine.getNodeScore(n.id);
+          final curCons = widget.engine.getNodeConsecutiveCount(n.id);
+          final maxCons = widget.engine.getNodeMaxConsecutiveCount(n.id);
+          final nodeSkips = allActionRecords
+              .where((r) => r.nodeId == n.id && r.isSkip)
+              .length;
+
+          scoredNodes.add(MapEntry(n, scoreRes));
+          streakList.add(
+            _NodeStreakOverview(
+              node: n,
+              currentConsecutive: curCons,
+              maxConsecutive: maxCons,
+              currentDays: scoreRes.streak,
+              maxDays: scoreRes.maxStreak,
+              skipCount: nodeSkips,
+            ),
           );
-          avgScore = totalScore / normalNodes.length;
         }
 
-        // 4. 标签归因聚合统计（跳过记录不计入挫折诱因）
+        if (scoredNodes.isNotEmpty) {
+          final totalScore =
+              scoredNodes.fold<double>(0.0, (sum, e) => sum + e.value.score);
+          avgScore = totalScore / scoredNodes.length;
+        }
+
+        scoredNodes.sort((a, b) => b.value.score.compareTo(a.value.score));
+
+        // 连续性聚合指标
+        streakList.sort((a, b) {
+          final cmp = b.currentConsecutive.compareTo(a.currentConsecutive);
+          if (cmp != 0) return cmp;
+          return b.maxConsecutive.compareTo(a.maxConsecutive);
+        });
+
+        final activeStreakNodeCount =
+            streakList.where((s) => s.currentConsecutive > 0).length;
+        final double avgCurrentConsecutive = streakList.isEmpty
+            ? 0.0
+            : streakList.fold<int>(0, (s, e) => s + e.currentConsecutive) /
+                streakList.length;
+
+        _NodeStreakOverview? bestCurrentStreakNode;
+        _NodeStreakOverview? bestMaxStreakNode;
+        for (final item in streakList) {
+          if (bestCurrentStreakNode == null ||
+              item.currentConsecutive >
+                  bestCurrentStreakNode.currentConsecutive) {
+            bestCurrentStreakNode = item;
+          }
+          if (bestMaxStreakNode == null ||
+              item.maxConsecutive > bestMaxStreakNode.maxConsecutive) {
+            bestMaxStreakNode = item;
+          }
+        }
+
+        // 4. 标签归因聚合统计（排除跳过）
         final Map<String, int> posTagCounts = {};
         final Map<String, int> negTagCounts = {};
         for (final r in allActionRecords) {
@@ -100,12 +177,6 @@ class _StatisticsViewState extends State<StatisticsView> {
           ..sort((a, b) => b.value.compareTo(a.value));
         final sortedNegTags = negTagCounts.entries.toList()
           ..sort((a, b) => b.value.compareTo(a.value));
-
-        // 5. 国策排行榜
-        final scoredNodes = normalNodes.map((n) {
-          return MapEntry(n, widget.engine.getNodeScore(n.id));
-        }).toList()
-          ..sort((a, b) => b.value.score.compareTo(a.value.score));
 
         return ListView(
           padding: const EdgeInsets.only(top: 0, bottom: 32),
@@ -135,7 +206,7 @@ class _StatisticsViewState extends State<StatisticsView> {
                         label: '习惯健康均分',
                         value: '${avgScore.toStringAsFixed(1)} 分',
                         valColor: ProgressColorHelper.getScoreColor(avgScore),
-                        subLabel: '共 ${normalNodes.length} 项国策',
+                        subLabel: '共 ${normalNodes.length} 项活跃国策',
                       ),
                       const SizedBox(width: 8),
                       _buildMetricTile(
@@ -154,14 +225,14 @@ class _StatisticsViewState extends State<StatisticsView> {
                   Row(
                     children: [
                       _buildMetricTile(
-                        label: '当前连续活跃',
-                        value: '$currentStreak 天',
+                        label: '当前全局连续',
+                        value: '${globalStreakStats.currentStreak} 天',
                         valColor: AppTheme.primaryBlue,
-                        subLabel: '全局自律节奏',
+                        subLabel: '历史最长 ${globalStreakStats.maxStreak} 天（跳过不断）',
                       ),
                       const SizedBox(width: 8),
                       _buildMetricTile(
-                        label: '累计记录天数',
+                        label: '累计执行天数',
                         value: '${activeDays.length} 天',
                         valColor: AppTheme.deepNavy,
                         subLabel: '共产生 $totalCount 次记录',
@@ -173,7 +244,110 @@ class _StatisticsViewState extends State<StatisticsView> {
             ),
             const SizedBox(height: 14),
 
-            // 模块二：16周打卡贡献热力图
+            // 模块二：连续性统计专项模块
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: const BoxDecoration(
+                color: AppTheme.surfaceWhite,
+                border: Border(
+                  top: BorderSide(color: AppTheme.borderLight, width: 0.8),
+                  bottom: BorderSide(color: AppTheme.borderLight, width: 0.8),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        '连续性统计',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                          color: AppTheme.deepNavy,
+                        ),
+                      ),
+                      Text(
+                        '跳过日自动冻结连续状态',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Colors.blueGrey.shade500,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      _buildMetricTile(
+                        label: '历史最长全局连续',
+                        value: '${globalStreakStats.maxStreak} 天',
+                        valColor: AppTheme.primaryBlue,
+                        subLabel: '当前 ${globalStreakStats.currentStreak} 天',
+                      ),
+                      const SizedBox(width: 8),
+                      _buildMetricTile(
+                        label: '连续中占比',
+                        value: '$activeStreakNodeCount / ${normalNodes.length}',
+                        valColor: activeStreakNodeCount > 0
+                            ? Colors.green.shade700
+                            : Colors.black54,
+                        subLabel:
+                            '均连 ${avgCurrentConsecutive.toStringAsFixed(1)} 次',
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      _buildMetricTile(
+                        label: '单项当前最高连击',
+                        value:
+                            '${bestCurrentStreakNode?.currentConsecutive ?? 0} 次',
+                        valColor: ProgressColorHelper.getIncreaseColor(
+                          bestCurrentStreakNode?.currentConsecutive ?? 0,
+                        ),
+                        subLabel: (bestCurrentStreakNode != null &&
+                                bestCurrentStreakNode.currentConsecutive > 0)
+                            ? bestCurrentStreakNode.node.title
+                            : '暂无进行中的连击',
+                      ),
+                      const SizedBox(width: 8),
+                      _buildMetricTile(
+                        label: '单项历史最高纪录',
+                        value:
+                            '${bestMaxStreakNode?.maxConsecutive ?? 0} 次',
+                        valColor: AppTheme.deepNavy,
+                        subLabel: (bestMaxStreakNode != null &&
+                                bestMaxStreakNode.maxConsecutive > 0)
+                            ? bestMaxStreakNode.node.title
+                            : '暂无历史连击纪录',
+                      ),
+                    ],
+                  ),
+
+                  // 国策连续进度明细（对比当前连击与个人最高纪录）
+                  if (streakList.isNotEmpty) ...[
+                    const SizedBox(height: 14),
+                    const Text(
+                      '各国策连续纪录',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        color: AppTheme.deepNavy,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    ...streakList.map((item) => _buildStreakProgressRow(item)),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+
+            // 模块三：16周打卡贡献热力图
             Container(
               padding: const EdgeInsets.symmetric(vertical: 14),
               decoration: const BoxDecoration(
@@ -204,7 +378,7 @@ class _StatisticsViewState extends State<StatisticsView> {
                     ),
                   ),
                   const SizedBox(height: 12),
-                  _buildHeatmapGrid(today, dailyRecordCount),
+                  _buildHeatmapGrid(today, dailyBreakdown),
                   if (_selectedHeatmapDate != null) ...[
                     const SizedBox(height: 10),
                     Padding(
@@ -223,7 +397,7 @@ class _StatisticsViewState extends State<StatisticsView> {
                                 size: 14, color: AppTheme.primaryBlue),
                             const SizedBox(width: 6),
                             Text(
-                              '${_formatDate(_selectedHeatmapDate!)}：共记录 $_selectedHeatmapCount 次',
+                              '${_formatDate(_selectedHeatmapDate!)}：+$_selectedHeatmapPos / -$_selectedHeatmapNeg · 跳过 $_selectedHeatmapSkip',
                               style: const TextStyle(
                                   fontSize: 12,
                                   fontWeight: FontWeight.bold,
@@ -239,7 +413,7 @@ class _StatisticsViewState extends State<StatisticsView> {
             ),
             const SizedBox(height: 14),
 
-            // 模块三：标签归因与诱因透视
+            // 模块四：标签归因与诱因透视
             Container(
               padding: const EdgeInsets.all(16),
               decoration: const BoxDecoration(
@@ -286,7 +460,7 @@ class _StatisticsViewState extends State<StatisticsView> {
             ),
             const SizedBox(height: 14),
 
-            // 模块四：国策得分榜单
+            // 模块五：国策效能榜单
             Container(
               padding: const EdgeInsets.all(16),
               decoration: const BoxDecoration(
@@ -377,7 +551,7 @@ class _StatisticsViewState extends State<StatisticsView> {
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    '连续 ${scoreRes.streak} 天 · 势能 E=${scoreRes.energy.toStringAsFixed(1)}',
+                                    '连续 ${scoreRes.streak} 天（最高 ${scoreRes.maxStreak} 天）· 势能 E=${scoreRes.energy.toStringAsFixed(1)}',
                                     style: const TextStyle(
                                         fontSize: 10, color: Colors.black45),
                                   ),
@@ -417,6 +591,96 @@ class _StatisticsViewState extends State<StatisticsView> {
     );
   }
 
+  Widget _buildStreakProgressRow(_NodeStreakOverview item) {
+    final double ratio = item.maxConsecutive > 0
+        ? (item.currentConsecutive / item.maxConsecutive).clamp(0.0, 1.0)
+        : 0.0;
+    final bool isAtRecord = item.currentConsecutive > 0 &&
+        item.currentConsecutive >= item.maxConsecutive;
+    final Color barColor = isAtRecord
+        ? AppTheme.primaryBlue
+        : (item.currentConsecutive > 0
+            ? Colors.green.shade600
+            : Colors.black26);
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      decoration: BoxDecoration(
+        color: AppTheme.bgCanvas,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppTheme.borderLight),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  item.node.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.bold,
+                    color: AppTheme.deepNavy,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (isAtRecord)
+                Container(
+                  margin: const EdgeInsets.only(right: 6),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: AppTheme.primaryBlue.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: const Text(
+                    '最高纪录',
+                    style: TextStyle(
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w800,
+                      color: AppTheme.primaryBlue,
+                    ),
+                  ),
+                ),
+              Text(
+                '当前 ${item.currentConsecutive} 次 / 最高 ${item.maxConsecutive} 次',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w800,
+                  color: item.currentConsecutive > 0
+                      ? AppTheme.deepNavy
+                      : Colors.black45,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(3),
+            child: LinearProgressIndicator(
+              value: ratio,
+              minHeight: 5,
+              backgroundColor: const Color(0xFFE2E8F0),
+              valueColor: AlwaysStoppedAnimation<Color>(barColor),
+            ),
+          ),
+          if (item.skipCount > 0) ...[
+            const SizedBox(height: 4),
+            Text(
+              '累计跳过 ${item.skipCount} 次（未中断连续）',
+              style: const TextStyle(fontSize: 10, color: Colors.black38),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildMetricTile({
     required String label,
     required String value,
@@ -445,8 +709,12 @@ class _StatisticsViewState extends State<StatisticsView> {
               ),
             ),
             const SizedBox(height: 2),
-            Text(subLabel,
-                style: const TextStyle(fontSize: 10, color: Colors.black38)),
+            Text(
+              subLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 10, color: Colors.black38),
+            ),
           ],
         ),
       ),
@@ -457,6 +725,8 @@ class _StatisticsViewState extends State<StatisticsView> {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
+        _buildLegendBox(const Color(0xFFCBD5E1)),
+        const Text(' 跳过  ', style: TextStyle(fontSize: 10, color: Colors.black38)),
         const Text('少 ', style: TextStyle(fontSize: 10, color: Colors.black38)),
         _buildLegendBox(const Color(0xFFF1F5F9)),
         const SizedBox(width: 3),
@@ -483,7 +753,10 @@ class _StatisticsViewState extends State<StatisticsView> {
     );
   }
 
-  Widget _buildHeatmapGrid(DateTime today, Map<DateTime, int> dailyCounts) {
+  Widget _buildHeatmapGrid(
+    DateTime today,
+    Map<DateTime, ({int pos, int neg, int skip})> dailyBreakdown,
+  ) {
     const int numWeeks = 16;
     final int todayWeekday = today.weekday;
     final startMonday = today
@@ -501,19 +774,30 @@ class _StatisticsViewState extends State<StatisticsView> {
             children: List.generate(7, (dayIndex) {
               final cellDate = weekStart.add(Duration(days: dayIndex));
               final isFuture = cellDate.isAfter(today);
-              final count = dailyCounts.entries
-                  .where((e) => _isSameDay(e.key, cellDate))
-                  .fold<int>(0, (sum, e) => sum + e.value);
 
+              int pos = 0;
+              int neg = 0;
+              int skip = 0;
+              for (final e in dailyBreakdown.entries) {
+                if (_isSameDay(e.key, cellDate)) {
+                  pos += e.value.pos;
+                  neg += e.value.neg;
+                  skip += e.value.skip;
+                }
+              }
+
+              final activeCount = pos + neg;
               Color cellColor = const Color(0xFFF1F5F9);
               if (!isFuture) {
-                if (count == 0) {
+                if (activeCount == 0 && skip > 0) {
+                  cellColor = const Color(0xFFCBD5E1);
+                } else if (activeCount == 0) {
                   cellColor = const Color(0xFFF1F5F9);
-                } else if (count == 1) {
+                } else if (activeCount == 1) {
                   cellColor = const Color(0xFFBBF7D0);
-                } else if (count == 2) {
+                } else if (activeCount == 2) {
                   cellColor = const Color(0xFF4ADE80);
-                } else if (count <= 4) {
+                } else if (activeCount <= 4) {
                   cellColor = const Color(0xFF16A34A);
                 } else {
                   cellColor = const Color(0xFF064E3B);
@@ -529,7 +813,9 @@ class _StatisticsViewState extends State<StatisticsView> {
                     : () {
                         setState(() {
                           _selectedHeatmapDate = cellDate;
-                          _selectedHeatmapCount = count;
+                          _selectedHeatmapPos = pos;
+                          _selectedHeatmapNeg = neg;
+                          _selectedHeatmapSkip = skip;
                         });
                       },
                 child: Container(

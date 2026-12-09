@@ -61,7 +61,8 @@ class HabitScoreConfig {
 class NodeScoreResult {
   final double score; // 总分 S ∈ [0, 100]
   final double energy; // 当前连续能量 E_t
-  final int streak; // 当前连续天数 c
+  final int streak; // 当前连续天数 c（跳过日冻结）
+  final int maxStreak; // 历史最长连续天数（跳过日冻结）
   final int lastBrokenStreak; // 最近一次断签前的连击天数 c_prev
   final double rValue; // 当前连续势能指标 R ∈ [0, 1]
   final double hValue; // 历史结构质量指标 H ∈ [0, 1]
@@ -71,6 +72,7 @@ class NodeScoreResult {
     this.score = 0.0,
     this.energy = 0.0,
     this.streak = 0,
+    this.maxStreak = 0,
     this.lastBrokenStreak = 0,
     this.rValue = 0.0,
     this.hValue = 0.0,

@@ -231,6 +231,7 @@ class NodeListView extends StatelessWidget {
               },
             )
           : ReorderableListView.builder(
+              buildDefaultDragHandles: false,
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.only(top: 0, bottom: 24),
               itemCount: visibleNodes.length,
@@ -246,18 +247,21 @@ class NodeListView extends StatelessWidget {
               },
               itemBuilder: (context, index) {
                 final node = visibleNodes[index];
-                return Container(
+                return ReorderableDelayedDragStartListener(
                   key: ValueKey(node.id),
-                  decoration: const BoxDecoration(
-                    color: AppTheme.surfaceWhite,
-                    border: Border(
-                      bottom: BorderSide(
-                        color: AppTheme.borderLight,
-                        width: 0.8,
+                  index: index,
+                  child: Container(
+                    decoration: const BoxDecoration(
+                      color: AppTheme.surfaceWhite,
+                      border: Border(
+                        bottom: BorderSide(
+                          color: AppTheme.borderLight,
+                          width: 0.8,
+                        ),
                       ),
                     ),
+                    child: _buildSeamlessNodeRow(node),
                   ),
-                  child: _buildSeamlessNodeRow(node),
                 );
               },
             ),
